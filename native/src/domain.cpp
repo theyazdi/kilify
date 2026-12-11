@@ -314,6 +314,7 @@ struct Nic {
     NET_LUID luid{};
     IN_ADDR v4{};
     bool hasV4 = false;
+    unsigned prefix4 = 0;
     IN_ADDR gw4{};
     bool hasGw4 = false;
     IN6_ADDR v6{};
@@ -323,7 +324,7 @@ struct Nic {
     std::vector<std::string> dns4;
 };
 
-bool RoutableV4(const IP_ADAPTER_ADDRESSES* adapter, IN_ADDR& out) {
+bool RoutableV4(const IP_ADAPTER_ADDRESSES* adapter, IN_ADDR& out, unsigned& prefix) {
     for (auto* address = adapter->FirstUnicastAddress; address; address = address->Next) {
         if (!address->Address.lpSockaddr || address->Address.lpSockaddr->sa_family != AF_INET) continue;
         IN_ADDR ip = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr)->sin_addr;
@@ -335,9 +336,19 @@ bool RoutableV4(const IP_ADAPTER_ADDRESSES* adapter, IN_ADDR& out) {
         if (ntohl(ip.s_addr) == 0 || (ntohl(ip.s_addr) >> 24) == 127) continue;
         if ((ntohl(ip.s_addr) >> 16) == 0xA9FE) continue;
         out = ip;
+        prefix = address->OnLinkPrefixLength;
+        if (prefix > 32) prefix = 32;
         return true;
     }
     return false;
+}
+
+bool OnLink4(const Nic& nic, const std::wstring& dest) {
+    if (!nic.hasV4 || nic.prefix4 == 0 || nic.prefix4 > 32) return false;
+    IN_ADDR addr{};
+    if (inet_pton(AF_INET, Utf8FromWide(dest).c_str(), &addr) != 1) return false;
+    unsigned long mask = nic.prefix4 == 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - nic.prefix4));
+    return (ntohl(nic.v4.s_addr) & mask) == (ntohl(addr.s_addr) & mask);
 }
 
 Nic FindNic(const std::wstring& friendly) {
@@ -357,9 +368,15 @@ Nic FindNic(const std::wstring& friendly) {
         if (!adapter->FriendlyName || !IeEquals(adapter->FriendlyName, friendly)) continue;
         nic.found = true;
         nic.luid = adapter->Luid;
-        nic.up = adapter->OperStatus == IfOperStatusUp && RoutableV4(adapter, nic.v4);
+        unsigned prefix = 0;
+        nic.up = adapter->OperStatus == IfOperStatusUp && RoutableV4(adapter, nic.v4, prefix);
+        nic.prefix4 = prefix;
         nic.hasV4 = nic.v4.s_addr != 0;
-        if (!nic.hasV4) RoutableV4(adapter, nic.v4);
+        if (!nic.hasV4) {
+            prefix = 0;
+            RoutableV4(adapter, nic.v4, prefix);
+            nic.prefix4 = prefix;
+        }
         nic.hasV4 = nic.v4.s_addr != 0;
         for (auto* gate = adapter->FirstGatewayAddress; gate; gate = gate->Next) {
             if (!gate->Address.lpSockaddr) continue;
@@ -810,6 +827,7 @@ void ResolveWatch() {
     bool changed = false;
     for (const auto& row : rows) {
         if (g_stop.load()) return;
+        if (IsIpv4Text(row.name) || IsIpv6Text(row.name)) continue;
         Nic nic = FindNic(row.adapter);
         bool up = false;
         try { up = TrafficFor(LiveAdapters(), row.adapter).ready; } catch (...) { up = false; }
@@ -1029,12 +1047,51 @@ void AddRoute(const SavedRoute& saved) {
     if (result != NO_ERROR && result != ERROR_OBJECT_ALREADY_EXISTS) Log(L"domain route add " + saved.dest + L" " + std::to_wstring(result));
 }
 
+bool UsableV4(const IN_ADDR& addr) {
+    unsigned long ip = ntohl(addr.s_addr);
+    if (ip == 0 || ip == 0xFFFFFFFF) return false;
+    if ((ip >> 24) == 127) return false;
+    if ((ip & 0xF0000000) == 0xE0000000) return false;
+    return true;
+}
+
+std::wstring CanonicalIp(const std::wstring& text) {
+    std::wstring name = Trim(text);
+    if (name.empty()) return L"";
+    for (auto& ch : name) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    if (name.front() == L'[') {
+        size_t end = name.find(L']');
+        if (end == std::wstring::npos) return L"";
+        name = name.substr(1, end - 1);
+    }
+    IN_ADDR v4{};
+    if (inet_pton(AF_INET, Utf8FromWide(name).c_str(), &v4) == 1) {
+        if (!UsableV4(v4)) return L"";
+        return TextV4(v4);
+    }
+    IN6_ADDR v6{};
+    if (inet_pton(AF_INET6, Utf8FromWide(name).c_str(), &v6) == 1) {
+        if (!PublicV6(v6)) return L"";
+        return TextV6(v6);
+    }
+    return L"";
+}
+
+std::vector<std::wstring> AddressesOf(const std::wstring& name, const std::wstring& id) {
+    if (IsIpv4Text(name) || IsIpv6Text(name)) return {name};
+    return IpsFor(id);
+}
+
 }  // namespace
 
 std::wstring NormalizeDomain(const std::wstring& text) {
     EnsureWinsock();
     std::wstring name = Trim(text);
     if (name.empty()) return L"";
+    std::wstring address = CanonicalIp(name);
+    if (!address.empty()) return address;
     for (auto& ch : name) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
@@ -1058,7 +1115,8 @@ std::wstring NormalizeDomain(const std::wstring& text) {
     for (auto& ch : name) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
-    if (IsIpv4Text(name) || IsIpv6Text(name)) return L"";
+    address = CanonicalIp(name);
+    if (!address.empty()) return address;
     if (name.size() > 253 || name.find(L'.') == std::wstring::npos) return L"";
     size_t atLabel = 0;
     int labels = 0;
@@ -1088,7 +1146,7 @@ std::wstring DomainStateKey(const std::vector<Adapter>& rows) {
     for (const auto& domain : g_config.domains) {
         if (!domain.enabled || domain.name.empty()) continue;
         Traffic traffic = TrafficFor(rows, domain.adapter);
-        std::vector<std::wstring> ips = IpsFor(domain.id);
+        std::vector<std::wstring> ips = AddressesOf(domain.name, domain.id);
         std::sort(ips.begin(), ips.end());
         std::vector<std::wstring> blocked;
         for (const auto& name : traffic.blocked) if (!name.empty()) blocked.push_back(Lower(name));
@@ -1112,7 +1170,7 @@ std::vector<DomainBlock> CollectDomainBlocks(const std::vector<Adapter>& rows) {
         block.ready = traffic.ready;
         block.blocked = traffic.blocked;
         block.allowed = traffic.allowed;
-        block.addresses = IpsFor(domain.id);
+        block.addresses = AddressesOf(domain.name, domain.id);
         std::sort(block.addresses.begin(), block.addresses.end());
         blocks.push_back(std::move(block));
     }
@@ -1252,7 +1310,7 @@ void RequestDomainSync() {
 void ApplyDomainNames(const std::vector<std::wstring>& names) {
     std::vector<std::wstring> wanted;
     for (const auto& name : names) {
-        if (name.empty()) continue;
+        if (name.empty() || IsIpv4Text(name) || IsIpv6Text(name)) continue;
         bool seen = false;
         for (const auto& have : wanted) if (IeEquals(have, name)) seen = true;
         if (!seen) wanted.push_back(Lower(name));
@@ -1276,19 +1334,17 @@ void ApplyDomainRoutes(const std::vector<DomainBlock>& blocks) {
         if (hop4.empty()) hop4 = GatewayFor(nic.luid, AF_INET);
         std::wstring hop6 = nic.hasGw6 ? TextV6(nic.gw6) : L"";
         if (hop6.empty()) hop6 = GatewayFor(nic.luid, AF_INET6);
-        if (hop4.empty() && hop6.empty()) {
-            Log(L"domain gateway " + block.adapter + L" missing");
-            continue;
-        }
+        size_t before = desired.size();
         Log(L"domain gateway " + block.adapter + L" v4=" + (hop4.empty() ? L"-" : hop4) + L" v6=" + (hop6.empty() ? L"-" : hop6));
         for (const auto& address : block.addresses) {
             SavedRoute row;
             row.luid = nic.luid.Value;
             row.dest = address;
             if (IsIpv4Text(address)) {
-                if (hop4.empty()) continue;
                 row.family = 4;
-                row.hop = hop4;
+                if (OnLink4(nic, address)) row.hop = L"-";
+                else if (hop4.empty()) continue;
+                else row.hop = hop4;
             } else if (IsIpv6Text(address)) {
                 if (hop6.empty()) continue;
                 row.family = 6;
@@ -1298,6 +1354,7 @@ void ApplyDomainRoutes(const std::vector<DomainBlock>& blocks) {
             for (const auto& have : desired) if (SameRoute(have, row)) seen = true;
             if (!seen) desired.push_back(row);
         }
+        if (desired.size() == before) Log(L"domain gateway " + block.adapter + L" missing");
     }
     std::vector<SavedRoute> previous = ReadRoutes();
     for (const auto& old : previous) {

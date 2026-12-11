@@ -283,7 +283,9 @@ int RunSelfTest() {
         check("normalize port", NormalizeDomain(L"google.com:443") == L"google.com");
         check("normalize wildcard", NormalizeDomain(L"*.Google.com.") == L"google.com");
         check("reject short", NormalizeDomain(L"google").empty());
-        check("reject ip", NormalizeDomain(L"1.2.3.4").empty());
+        check("accept ip", NormalizeDomain(L"192.168.111.243") == L"192.168.111.243");
+        check("accept public ip", NormalizeDomain(L"1.2.3.4") == L"1.2.3.4");
+        check("reject loopback", NormalizeDomain(L"127.0.0.1").empty());
         check("covers www", DomainCovers(L"www.google.com", L"google.com"));
         check("covers apex", DomainCovers(L"google.com", L"google.com"));
         check("not cousin", !DomainCovers(L"notgoogle.com", L"google.com"));

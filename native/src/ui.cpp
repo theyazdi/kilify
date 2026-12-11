@@ -4,9 +4,16 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <uxtheme.h>
+#include <ipexport.h>
+#include <icmpapi.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <map>
+#include <memory>
 
 namespace {
 
@@ -36,6 +43,12 @@ constexpr int IDC_DOM_ADAPTER = 112;
 constexpr int IDC_DOM_SWITCH = 113;
 constexpr int IDC_DOMAINS = 114;
 constexpr int IDC_DOM_LIST = 115;
+constexpr int IDC_PING = 116;
+constexpr int IDC_PING_EDIT = 801;
+constexpr int IDC_PING_LIST = 802;
+constexpr int IDC_PING_GO = 803;
+constexpr UINT WM_PING_HIT = WM_APP + 31;
+constexpr UINT WM_PING_DONE = WM_APP + 32;
 constexpr int IDC_DOMAIN_EDIT = 510;
 constexpr int IDM_OPEN = 401;
 constexpr int IDM_TOGGLE = 402;
@@ -1689,6 +1702,312 @@ void ClearImages() {
     }
 }
 
+struct PingFace {
+    std::wstring name;
+    std::wstring source;
+    unsigned long addr = 0;
+    unsigned long long luid = 0;
+    unsigned prefix = 0;
+    unsigned long gateway = 0;
+};
+
+struct PingHit {
+    int index = 0;
+    bool ok = false;
+    unsigned rtt = 0;
+};
+
+struct PingSend {
+    int index = 0;
+    PingFace face;
+};
+
+struct PingJob {
+    HWND hwnd = nullptr;
+    std::shared_ptr<std::atomic<bool>> open;
+    unsigned long dest = 0;
+    std::vector<PingSend> faces;
+};
+
+struct PingState {
+    HWND edit = nullptr;
+    HWND list = nullptr;
+    HWND go = nullptr;
+    bool busy = false;
+    std::vector<PingFace> faces;
+    std::shared_ptr<std::atomic<bool>> open = std::make_shared<std::atomic<bool>>(true);
+};
+
+struct PingRouteBox {
+    MIB_IPFORWARD_ROW2 row;
+    unsigned char pad[256];
+};
+
+bool SameLan(unsigned long source, unsigned prefix, unsigned long dest) {
+    if (prefix == 0 || prefix > 32) return false;
+    unsigned long mask = prefix == 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - prefix));
+    return (ntohl(source) & mask) == (ntohl(dest) & mask);
+}
+
+void FillPingRoute(MIB_IPFORWARD_ROW2& row, unsigned long long luid, unsigned long dest, unsigned long hop) {
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid.Value = luid;
+    row.Metric = 1;
+    row.Protocol = static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT);
+    row.DestinationPrefix.Prefix.si_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = dest;
+    row.DestinationPrefix.PrefixLength = 32;
+    row.NextHop.si_family = AF_INET;
+    row.NextHop.Ipv4.sin_family = AF_INET;
+    row.NextHop.Ipv4.sin_addr.s_addr = hop;
+}
+
+bool AddPingRoute(unsigned long long luid, unsigned long dest, unsigned long hop) {
+    PingRouteBox box{};
+    FillPingRoute(box.row, luid, dest, hop);
+    DWORD result = CreateIpForwardEntry2(&box.row);
+    return result == NO_ERROR;
+}
+
+void RemovePingRoute(unsigned long long luid, unsigned long dest, unsigned long hop) {
+    PingRouteBox box{};
+    FillPingRoute(box.row, luid, dest, hop);
+    DeleteIpForwardEntry2(&box.row);
+}
+
+std::vector<PingFace> UpFaces() {
+    std::vector<PingFace> list;
+    ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG size = 24 * 1024;
+    std::vector<unsigned char> buffer(size);
+    ULONG result = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+    if (result == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(size);
+        result = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+    }
+    if (result != NO_ERROR) return list;
+    for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
+        if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (adapter->OperStatus != IfOperStatusUp) continue;
+        if (!adapter->FriendlyName || !adapter->FriendlyName[0]) continue;
+        IN_ADDR chosen{};
+        bool have = false;
+        unsigned facePrefix = 0;
+        for (auto* address = adapter->FirstUnicastAddress; address; address = address->Next) {
+            if (!address->Address.lpSockaddr || address->Address.lpSockaddr->sa_family != AF_INET) continue;
+            IN_ADDR ip = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr)->sin_addr;
+            unsigned long host = ntohl(ip.s_addr);
+            if (host == 0 || (host >> 24) == 127 || (host >> 16) == 0xA9FE) continue;
+            chosen = ip;
+            have = true;
+            facePrefix = address->OnLinkPrefixLength;
+            if (facePrefix > 32) facePrefix = 32;
+            break;
+        }
+        if (!have) continue;
+        unsigned long gateway = 0;
+        for (auto* gate = adapter->FirstGatewayAddress; gate; gate = gate->Next) {
+            if (!gate->Address.lpSockaddr || gate->Address.lpSockaddr->sa_family != AF_INET) continue;
+            unsigned long hop = reinterpret_cast<sockaddr_in*>(gate->Address.lpSockaddr)->sin_addr.s_addr;
+            if (!hop) continue;
+            gateway = hop;
+            break;
+        }
+        wchar_t text[INET_ADDRSTRLEN]{};
+        if (!InetNtopW(AF_INET, &chosen, text, INET_ADDRSTRLEN)) continue;
+        bool seen = false;
+        for (const auto& row : list) if (IeEquals(row.name, adapter->FriendlyName)) seen = true;
+        if (seen) continue;
+        PingFace face;
+        face.name = adapter->FriendlyName;
+        face.source = text;
+        face.addr = chosen.s_addr;
+        face.luid = adapter->Luid.Value;
+        face.prefix = facePrefix;
+        face.gateway = gateway;
+        list.push_back(std::move(face));
+    }
+    return list;
+}
+
+bool TargetAddress(const std::wstring& text, unsigned long& dest, std::wstring& shown) {
+    std::wstring name = NormalizeDomain(text);
+    if (name.empty()) return false;
+    IN_ADDR addr{};
+    if (inet_pton(AF_INET, Utf8FromWide(name).c_str(), &addr) == 1) {
+        dest = addr.s_addr;
+        shown = name;
+        return true;
+    }
+    ADDRINFOW hints{};
+    hints.ai_family = AF_INET;
+    ADDRINFOW* result = nullptr;
+    if (GetAddrInfoW(name.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
+    dest = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr.s_addr;
+    wchar_t textIp[INET_ADDRSTRLEN]{};
+    InetNtopW(AF_INET, &reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr, textIp, INET_ADDRSTRLEN);
+    FreeAddrInfoW(result);
+    shown = name + L" (" + textIp + L")";
+    return dest != 0;
+}
+
+DWORD WINAPI PingThread(LPVOID param) {
+    std::unique_ptr<PingJob> job(static_cast<PingJob*>(param));
+    for (const auto& face : job->faces) {
+        if (!job->open->load()) break;
+        bool ok = false;
+        unsigned rtt = 0;
+        const PingFace& card = face.face;
+        unsigned long hop = 0;
+        if (!SameLan(card.addr, card.prefix, job->dest)) hop = card.gateway;
+        bool added = card.luid != 0 && AddPingRoute(card.luid, job->dest, hop);
+        HANDLE icmp = IcmpCreateFile();
+        if (icmp != INVALID_HANDLE_VALUE) {
+            unsigned char payload[32];
+            std::memset(payload, 0x6b, sizeof(payload));
+            IP_OPTION_INFORMATION opt{};
+            opt.Ttl = 128;
+            unsigned char reply[sizeof(ICMP_ECHO_REPLY) + sizeof(payload) + 16]{};
+            DWORD got = IcmpSendEcho2Ex(icmp, nullptr, nullptr, nullptr, card.addr, job->dest, payload, sizeof(payload), &opt, reply, sizeof(reply), 1500);
+            if (got > 0) {
+                auto* echo = reinterpret_cast<ICMP_ECHO_REPLY*>(reply);
+                ok = echo->Status == IP_SUCCESS;
+                rtt = echo->RoundTripTime;
+            }
+            IcmpCloseHandle(icmp);
+        }
+        if (added) RemovePingRoute(card.luid, job->dest, hop);
+        if (!job->open->load()) break;
+        auto* hit = new PingHit{face.index, ok, rtt};
+        if (!PostMessageW(job->hwnd, WM_PING_HIT, 0, reinterpret_cast<LPARAM>(hit))) delete hit;
+    }
+    if (job->open->load()) PostMessageW(job->hwnd, WM_PING_DONE, 0, 0);
+    return 0;
+}
+
+void FillPingList(PingState& state) {
+    ListView_DeleteAllItems(state.list);
+    state.faces = UpFaces();
+    HWND list = state.list;
+    const std::vector<PingFace>& faces = state.faces;
+    for (int i = 0; i < static_cast<int>(faces.size()); ++i) {
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.iItem = i;
+        item.pszText = const_cast<wchar_t*>(faces[i].name.c_str());
+        item.lParam = static_cast<LPARAM>(faces[i].addr);
+        ListView_InsertItem(list, &item);
+        ListView_SetItemText(list, i, 1, const_cast<wchar_t*>(faces[i].source.c_str()));
+        ListView_SetCheckState(list, i, TRUE);
+    }
+}
+
+LRESULT CALLBACK PingProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<PingState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        state = static_cast<PingState*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) return Colorize(msg, wp, lp);
+    if (msg == WM_DRAWITEM) { DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp)); return TRUE; }
+    if (msg == WM_ERASEBKGND) {
+        RECT rect{};
+        GetClientRect(hwnd, &rect);
+        FillRect(reinterpret_cast<HDC>(wp), &rect, g_brBg);
+        return 1;
+    }
+    if (msg == WM_PING_HIT) {
+        std::unique_ptr<PingHit> hit(reinterpret_cast<PingHit*>(lp));
+        if (state && state->list && hit) {
+            std::wstring text = hit->ok ? Format(T(L"pingMs"), std::to_wstring(hit->rtt)) : T(L"pingFail");
+            ListView_SetItemText(state->list, hit->index, 2, const_cast<wchar_t*>(text.c_str()));
+        }
+        return 0;
+    }
+    if (msg == WM_PING_DONE) {
+        if (state) {
+            state->busy = false;
+            if (state->go) EnableWindow(state->go, TRUE);
+        }
+        return 0;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDC_PING_GO && state && !state->busy) {
+        wchar_t typed[256]{};
+        GetWindowTextW(state->edit, typed, 256);
+        unsigned long dest = 0;
+        std::wstring shown;
+        if (!TargetAddress(typed, dest, shown)) {
+            ShowMessage(hwnd, T(L"pingBad"), MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        auto job = std::make_unique<PingJob>();
+        job->hwnd = hwnd;
+        job->open = state->open;
+        job->dest = dest;
+        int count = ListView_GetItemCount(state->list);
+        for (int i = 0; i < count; ++i) {
+            if (!ListView_GetCheckState(state->list, i)) {
+                ListView_SetItemText(state->list, i, 2, const_cast<wchar_t*>(L""));
+                continue;
+            }
+            if (static_cast<size_t>(i) >= state->faces.size()) continue;
+            std::wstring wait = L"...";
+            ListView_SetItemText(state->list, i, 2, const_cast<wchar_t*>(wait.c_str()));
+            job->faces.push_back({i, state->faces[static_cast<size_t>(i)]});
+        }
+        if (job->faces.empty()) {
+            ShowMessage(hwnd, count == 0 ? T(L"pingNone") : T(L"pingNeed"), MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        SetWindowTextW(hwnd, (T(L"pingTitle") + L"  " + shown).c_str());
+        state->busy = true;
+        EnableWindow(state->go, FALSE);
+        PingJob* raw = job.release();
+        HANDLE thread = CreateThread(nullptr, 0, PingThread, raw, 0, nullptr);
+        if (thread) CloseHandle(thread);
+        else {
+            delete raw;
+            state->busy = false;
+            EnableWindow(state->go, TRUE);
+        }
+        return 0;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+    if (msg == WM_DESTROY) {
+        if (state) state->open->store(false);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ShowPingDialog() {
+    PingState state;
+    DWORD extra = WS_EX_DLGMODALFRAME | (Persian() ? (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) : 0);
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT bounds{0, 0, S(720), S(620)};
+    AdjustWindowRectEx(&bounds, style, FALSE, extra);
+    HWND dialog = CreateWindowExW(extra, L"KsPing", T(L"pingTitle").c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
+        bounds.right - bounds.left, bounds.bottom - bounds.top, g_hwnd, nullptr, g_inst, &state);
+    if (!dialog) return;
+    DWORD reading = Persian() ? WS_EX_RTLREADING : 0;
+    MakeLabel(dialog, T(L"pingBody"), S(20), S(16), S(680), S(52), g_font, true, true);
+    MakeLabel(dialog, T(L"pingTarget"), S(20), S(72), S(680), S(22), g_font, true, false);
+    state.edit = CreateWindowExW(reading, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+        S(20), S(98), S(680), S(32), dialog, reinterpret_cast<HMENU>(IDC_PING_EDIT), g_inst, nullptr);
+    SendMessageW(state.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+    state.list = MakeList(dialog, IDC_PING_LIST, S(20), S(146), S(680), S(380), true);
+    AddColumn(state.list, T(L"colAdapter"), S(280));
+    AddColumn(state.list, T(L"colAddress"), S(180));
+    AddColumn(state.list, T(L"colResult"), S(180));
+    FillPingList(state);
+    state.go = MakeButton(dialog, IDC_PING_GO, T(L"pingGo"), S(520), S(546), S(180), S(36), kBlue, g_font);
+    MakeButton(dialog, IDCANCEL, T(L"btnCancel"), S(20), S(546), S(140), S(36), kButton, g_font);
+    if (ListView_GetItemCount(state.list) == 0) ShowMessage(dialog, T(L"pingNone"), MB_OK | MB_ICONINFORMATION);
+    SetFocus(state.edit);
+    RunModal(dialog, g_hwnd);
+}
+
 void CreateControls(HWND hwnd) {
     ClearImages();
     DWORD reading = Persian() ? WS_EX_RTLREADING : 0;
@@ -1717,10 +2036,11 @@ void CreateControls(HWND hwnd) {
     MakeButton(hwnd, IDC_DOM_REMOVE, T(L"btnRemove"), S(396), S(656), S(100), S(34), kButton, g_font);
     MakeButton(hwnd, IDC_DOM_ADAPTER, T(L"btnAdapter"), S(206), S(656), S(180), S(34), kButton, g_font);
     MakeButton(hwnd, IDC_DOM_SWITCH, T(L"btnDomainSwitch"), S(24), S(656), S(172), S(34), kButton, g_font);
-    g_lan = MakeCheck(hwnd, IDC_LAN, T(L"lan"), S(24), S(698), S(652), S(24));
-    g_start = MakeCheck(hwnd, IDC_START, T(L"startup"), S(24), S(724), S(652), S(24));
-    g_toggle = MakeButton(hwnd, IDC_TOGGLE, T(L"btnOn"), S(24), S(754), S(652), S(46), kGreen, g_fontBold);
-    MakeLabel(hwnd, T(L"hint"), S(24), S(806), S(652), S(40), g_fontSmall, true, true);
+    MakeButton(hwnd, IDC_PING, T(L"btnPing"), S(24), S(698), S(652), S(34), kBlue, g_font);
+    g_lan = MakeCheck(hwnd, IDC_LAN, T(L"lan"), S(24), S(742), S(652), S(24));
+    g_start = MakeCheck(hwnd, IDC_START, T(L"startup"), S(24), S(768), S(652), S(24));
+    g_toggle = MakeButton(hwnd, IDC_TOGGLE, T(L"btnOn"), S(24), S(798), S(652), S(46), kGreen, g_fontBold);
+    MakeLabel(hwnd, T(L"hint"), S(24), S(850), S(652), S(40), g_fontSmall, true, true);
     SetChecks();
     RefreshList();
     RefreshDomainList();
@@ -1856,6 +2176,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_DOM_REMOVE) { RemoveDomains(); return 0; }
         if (id == IDC_DOM_ADAPTER) { ChangeDomainAdapter(); return 0; }
         if (id == IDC_DOM_SWITCH) { SwitchDomains(); return 0; }
+        if (id == IDC_PING) { ShowPingDialog(); return 0; }
         if (id == IDM_OPEN) { ShowMainWindow(); return 0; }
         if (id == IDM_EXIT) { g_reallyExit = true; DestroyWindow(hwnd); return 0; }
         if (id == IDM_EXITOFF) {
@@ -1947,7 +2268,7 @@ void RunUi(bool startInTray) {
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int avail = work.bottom - work.top - 64;
-    int want = MulDiv(860, g_dpi, 96);
+    int want = MulDiv(910, g_dpi, 96);
     if (avail > 0 && want > avail) {
         g_dpi = g_dpi * avail / want;
         if (g_dpi < 72) g_dpi = 72;
@@ -1965,9 +2286,10 @@ void RunUi(bool startInTray) {
     RegisterOnce(L"KsSibling", SiblingProc, g_brBg);
     RegisterOnce(L"KsAdapter", AdapterProc, g_brBg);
     RegisterOnce(L"KsDomain", DomainProc, g_brBg);
+    RegisterOnce(L"KsPing", PingProc, g_brBg);
     DWORD extra = WS_EX_APPWINDOW | (Persian() ? (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) : 0);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, S(700), S(860)};
+    RECT bounds{0, 0, S(700), S(910)};
     AdjustWindowRectEx(&bounds, style, FALSE, extra);
     int width = bounds.right - bounds.left;
     int height = bounds.bottom - bounds.top;
