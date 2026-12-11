@@ -1,0 +1,6 @@
+native/build/
+*.o
+*.obj
+*.pdb
+*.ilk
+*.log
