@@ -1276,7 +1276,7 @@ void JoinDomainMonitor() {
     if (!g_stop.load()) return;
     if (g_waiting.load() > 0 || WorkerSyncing()) return;
     if (!g_thread || GetCurrentThreadId() == g_workerId) return;
-    WaitForSingleObject(g_thread, INFINITE);
+    while (WaitForSingleObject(g_thread, 200) == WAIT_TIMEOUT) NoteWork(T(L"workWait"));
     CloseHandle(g_thread);
     g_thread = nullptr;
 }
@@ -1317,6 +1317,7 @@ void ApplyDomainNames(const std::vector<std::wstring>& names) {
     }
     std::sort(wanted.begin(), wanted.end());
     if (wanted == g_nrptApplied) return;
+    NoteWork(T(L"workDns"));
     DeleteNrptKeys();
     for (const auto& name : wanted) WriteNrpt(name);
     g_nrptApplied = wanted;
@@ -1325,6 +1326,7 @@ void ApplyDomainNames(const std::vector<std::wstring>& names) {
 }
 
 void ApplyDomainRoutes(const std::vector<DomainBlock>& blocks) {
+    NoteWork(T(L"workRoutes"));
     std::vector<SavedRoute> desired;
     for (const auto& block : blocks) {
         if (!block.ready || block.addresses.empty()) continue;

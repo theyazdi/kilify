@@ -41,12 +41,22 @@ constexpr int IDC_DOM_ADD = 110;
 constexpr int IDC_DOM_REMOVE = 111;
 constexpr int IDC_DOM_ADAPTER = 112;
 constexpr int IDC_DOM_SWITCH = 113;
+constexpr int IDC_DOM_EDIT = 117;
 constexpr int IDC_DOMAINS = 114;
 constexpr int IDC_DOM_LIST = 115;
 constexpr int IDC_PING = 116;
 constexpr int IDC_PING_EDIT = 801;
 constexpr int IDC_PING_LIST = 802;
 constexpr int IDC_PING_GO = 803;
+constexpr int IDC_PAGE_NET = 130;
+constexpr int IDC_PAGE_CLOCK = 131;
+constexpr int IDC_CLOCK_ADD = 132;
+constexpr int IDC_CLOCK_REMOVE = 133;
+constexpr int IDC_CLOCK_ZONE = 134;
+constexpr int IDC_CLOCK_RUN = 135;
+constexpr int IDC_CLOCK_LIST = 136;
+constexpr int IDC_ZONE_SEARCH = 137;
+constexpr int IDC_ZONE_LIST = 138;
 constexpr UINT WM_PING_HIT = WM_APP + 31;
 constexpr UINT WM_PING_DONE = WM_APP + 32;
 constexpr int IDC_DOMAIN_EDIT = 510;
@@ -80,6 +90,31 @@ HWND g_toggle = nullptr;
 HWND g_lan = nullptr;
 HWND g_start = nullptr;
 HWND g_apps = nullptr;
+HWND g_subtitle = nullptr;
+HWND g_hint = nullptr;
+HWND g_add = nullptr;
+HWND g_removeBtn = nullptr;
+HWND g_adapterBtn = nullptr;
+HWND g_shortcut = nullptr;
+HWND g_domSwitch = nullptr;
+HWND g_domAdapter = nullptr;
+HWND g_domEdit = nullptr;
+HWND g_domRemove = nullptr;
+HWND g_domAdd = nullptr;
+HWND g_ping = nullptr;
+HWND g_pageNet = nullptr;
+HWND g_pageClock = nullptr;
+HWND g_clockNow = nullptr;
+HWND g_clockCaption = nullptr;
+HWND g_clockList = nullptr;
+HWND g_clockRun = nullptr;
+HWND g_clockZone = nullptr;
+HWND g_clockRemove = nullptr;
+HWND g_clockAdd = nullptr;
+HWND g_clockHint = nullptr;
+int g_page = 0;
+bool g_clockFill = false;
+std::vector<std::wstring> g_clockRowIds;
 HMENU g_menu = nullptr;
 HIMAGELIST g_images = nullptr;
 HFONT g_font = nullptr;
@@ -344,7 +379,43 @@ void RefreshList() {
     }
 }
 
+std::wstring g_workText;
+
+void PumpUi() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE)) DispatchMessageW(&msg);
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+}
+
+void ShowWork(const std::wstring& text) {
+    bool fresh = text != g_workText;
+    g_workText = text;
+    if (fresh) Log(text);
+    g_statusBig = text;
+    g_statusColor = RGB(242, 184, 75);
+    g_statusDetail = T(L"workDetail");
+    g_detailColor = kMuted;
+    if (g_brPanel) DeleteObject(g_brPanel);
+    g_brPanel = CreateSolidBrush(kCard);
+    if (g_hwnd) {
+        SetWindowTextW(g_hwnd, (T(L"appTitle") + L" — " + text).c_str());
+        SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    }
+    if (g_panel) {
+        InvalidateRect(g_panel, nullptr, FALSE);
+        UpdateWindow(g_panel);
+    }
+    PumpUi();
+}
+
+void RefreshClockNow();
+
 void UpdateView() {
+    g_workText.clear();
+    if (g_hwnd) {
+        SetWindowTextW(g_hwnd, T(L"appTitle").c_str());
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    }
     bool on = g_config.enabled;
     bool domOn = g_config.domainsEnabled;
     bool ready = g_plan.allReady;
@@ -404,6 +475,8 @@ void UpdateView() {
         InvalidateRect(g_toggle, nullptr, TRUE);
     }
     if (g_apps) SetWindowTextW(g_apps, Format(T(L"apps"), std::to_wstring(g_config.apps.size())).c_str());
+    if (g_clockCaption) SetWindowTextW(g_clockCaption, Format(T(L"clockApps"), std::to_wstring(g_config.clocks.size())).c_str());
+    if (g_page == 1) RefreshClockNow();
     if (g_domCaption) SetWindowTextW(g_domCaption, Format(T(L"domains"), std::to_wstring(g_config.domains.size())).c_str());
     if (g_domains) {
         g_uiLock = true;
@@ -453,6 +526,11 @@ void NoteBalloon() {
 
 void RefreshDomainList() {
     if (!g_domList) return;
+    std::vector<std::wstring> keep;
+    int selected = -1;
+    while ((selected = ListView_GetNextItem(g_domList, selected, LVNI_SELECTED)) != -1) {
+        if (selected >= 0 && selected < static_cast<int>(g_domRowIds.size())) keep.push_back(g_domRowIds[static_cast<size_t>(selected)]);
+    }
     g_domRowIds.clear();
     ListView_DeleteAllItems(g_domList);
     std::vector<DomainBlock> blocks = CollectDomainBlocks(g_plan.adapters);
@@ -475,6 +553,9 @@ void RefreshDomainList() {
         ListView_InsertItem(g_domList, &item);
         ListView_SetItemText(g_domList, index, 1, const_cast<wchar_t*>(adapter.c_str()));
         ListView_SetItemText(g_domList, index, 2, const_cast<wchar_t*>(status.c_str()));
+        bool hit = false;
+        for (const auto& id : keep) if (id == domain.id) hit = true;
+        if (hit) ListView_SetItemState(g_domList, index, LVIS_SELECTED, LVIS_SELECTED);
         g_domRowIds.push_back(domain.id);
         ++index;
     }
@@ -491,7 +572,7 @@ void RefreshPlan() {
 }
 
 bool ApplyNow() {
-    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    NoteWork(T(L"workFirewall"));
     bool ok = true;
     try {
         RefreshPlan();
@@ -542,6 +623,7 @@ void Tick() {
             return;
         }
         try {
+            NoteWork(T(L"workFirewall"));
             SyncRules(&g_plan);
             g_nextSync = 0;
         } catch (const KsError& error) {
@@ -1299,29 +1381,38 @@ LRESULT CALLBACK DomainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-DomainState ShowDomainDialog(bool pickOnly, const std::wstring& adapter) {
+DomainState ShowDomainDialog(bool pickOnly, const std::wstring& adapter, const std::wstring& name = L"", bool editing = false, int count = 1) {
     DomainState state;
     state.pickOnly = pickOnly;
     state.adapter = adapter;
+    state.name = name;
     DWORD extra = WS_EX_DLGMODALFRAME | (Persian() ? (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) : 0);
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     int height = pickOnly ? 560 : 640;
     RECT bounds{0, 0, S(720), S(height)};
     AdjustWindowRectEx(&bounds, style, FALSE, extra);
-    std::wstring title = T(pickOnly ? L"adapterTitle" : L"addDomainTitle");
+    const wchar_t* titleKey = L"addDomainTitle";
+    if (pickOnly) titleKey = L"adapterTitle";
+    else if (editing) titleKey = L"editDomainTitle";
+    std::wstring title = T(titleKey);
     HWND dialog = CreateWindowExW(extra, L"KsDomain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
         bounds.right - bounds.left, bounds.bottom - bounds.top, g_hwnd, nullptr, g_inst, &state);
     if (!dialog) return state;
     DWORD reading = Persian() ? WS_EX_RTLREADING : 0;
     int y = 16;
+    if (pickOnly && count > 1) {
+        MakeLabel(dialog, Format(T(L"domainMany"), std::to_wstring(count)), S(20), S(y), S(680), S(36), g_font, true, true);
+        y += 40;
+    }
     if (!pickOnly) {
-        MakeLabel(dialog, T(L"addDomainBody"), S(20), S(y), S(680), S(64), g_font, true, true);
+        MakeLabel(dialog, T(editing ? L"editDomainBody" : L"addDomainBody"), S(20), S(y), S(680), S(64), g_font, true, true);
         y += 72;
         MakeLabel(dialog, T(L"domainName"), S(20), S(y), S(680), S(22), g_font, true, false);
         y += 24;
-        state.edit = CreateWindowExW(reading, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+        state.edit = CreateWindowExW(reading, L"EDIT", name.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
             S(20), S(y), S(680), S(32), dialog, reinterpret_cast<HMENU>(IDC_DOMAIN_EDIT), g_inst, nullptr);
         SendMessageW(state.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+        if (editing) SendMessageW(state.edit, EM_SETSEL, 0, -1);
         y += 44;
     }
     state.search = CreateWindowExW(reading, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
@@ -1644,10 +1735,19 @@ void ChangeDomainAdapter() {
     std::vector<std::wstring> ids = SelectedDomainIds();
     if (ids.empty()) { Info(T(L"selectDomain")); return; }
     std::wstring current;
+    bool have = false;
+    bool same = true;
     for (const auto& domain : g_config.domains) {
-        for (const auto& id : ids) if (domain.id == id) current = domain.adapter;
+        bool hit = false;
+        for (const auto& id : ids) if (domain.id == id) hit = true;
+        if (!hit) continue;
+        if (!have) {
+            current = domain.adapter;
+            have = true;
+        } else if (!IeEquals(current, domain.adapter)) same = false;
     }
-    DomainState state = ShowDomainDialog(true, current);
+    if (!same) current.clear();
+    DomainState state = ShowDomainDialog(true, current, L"", false, static_cast<int>(ids.size()));
     if (!state.accepted) return;
     for (auto& domain : g_config.domains) {
         for (const auto& id : ids) if (domain.id == id) domain.adapter = state.adapter;
@@ -1662,6 +1762,45 @@ void ChangeDomainAdapter() {
         RefreshDomainList();
         UpdateView();
     }
+}
+
+void EditDomain() {
+    std::vector<std::wstring> ids = SelectedDomainIds();
+    if (ids.empty()) { Info(T(L"selectDomain")); return; }
+    if (ids.size() != 1) { Info(T(L"selectOneDomain")); return; }
+    std::wstring id = ids[0];
+    std::wstring name;
+    std::wstring adapter;
+    bool found = false;
+    for (const auto& domain : g_config.domains) {
+        if (domain.id != id) continue;
+        name = domain.name;
+        adapter = domain.adapter;
+        found = true;
+    }
+    if (!found) return;
+    DomainState state = ShowDomainDialog(false, adapter, name, true, 1);
+    if (!state.accepted) return;
+    for (const auto& domain : g_config.domains) {
+        if (domain.id == id) continue;
+        if (IeEquals(domain.name, state.name)) {
+            Info(T(L"domainDup"));
+            return;
+        }
+    }
+    for (auto& domain : g_config.domains) {
+        if (domain.id != id) continue;
+        domain.name = state.name;
+        domain.adapter = state.adapter;
+    }
+    SaveConfig();
+    PublishDomainWatch();
+    g_lastSignature.clear();
+    g_nextSync = 0;
+    RefreshDomainList();
+    if (g_config.domainsEnabled) {
+        if (!ApplyNow()) Warn(g_lastError);
+    } else UpdateView();
 }
 
 void SwitchDomains() {
@@ -2008,12 +2147,386 @@ void ShowPingDialog() {
     RunModal(dialog, g_hwnd);
 }
 
+std::wstring TwoDigits(unsigned value) {
+    std::wstring text = std::to_wstring(value);
+    if (text.size() < 2) text = L"0" + text;
+    return text;
+}
+
+std::wstring StampClock(const SYSTEMTIME& time) {
+    return std::to_wstring(time.wYear) + L"/" + TwoDigits(time.wMonth) + L"/" + TwoDigits(time.wDay)
+        + L"  " + TwoDigits(time.wHour) + L":" + TwoDigits(time.wMinute);
+}
+
+void ShowCtrl(HWND hwnd, bool on) {
+    if (hwnd) ShowWindow(hwnd, on ? SW_SHOW : SW_HIDE);
+}
+
+void PaintPageButton(HWND hwnd, bool active) {
+    if (!hwnd) return;
+    SetPropW(hwnd, L"bg", reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(active ? kBlue : kButton)));
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+ClockEntry* FindClock(const std::wstring& id) {
+    for (auto& clock : g_config.clocks) if (clock.id == id) return &clock;
+    return nullptr;
+}
+
+std::vector<std::wstring> SelectedClockIds() {
+    std::vector<std::wstring> ids;
+    if (!g_clockList) return ids;
+    int index = -1;
+    while ((index = ListView_GetNextItem(g_clockList, index, LVNI_SELECTED)) != -1) {
+        if (index >= 0 && index < static_cast<int>(g_clockRowIds.size())) ids.push_back(g_clockRowIds[static_cast<size_t>(index)]);
+    }
+    return ids;
+}
+
+void RefreshClockNow() {
+    if (!g_clockNow || g_clockFill) return;
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    std::wstring text = Format(T(L"clockNow"), StampClock(local));
+    std::vector<std::wstring> ids = SelectedClockIds();
+    const ClockEntry* clock = ids.empty() ? nullptr : FindClock(ids[0]);
+    SYSTEMTIME zoneTime{};
+    text += L"\r\n";
+    if (clock && !clock->zone.empty() && ZoneLocalTime(clock->zone, &zoneTime)) {
+        text += Format(T(L"clockNowZone"), StampClock(zoneTime), ZoneLabel(clock->zone));
+    } else {
+        text += T(L"clockNowPick");
+    }
+    SetWindowTextW(g_clockNow, text.c_str());
+}
+
+void RefreshClockList() {
+    if (g_clockCaption) SetWindowTextW(g_clockCaption, Format(T(L"clockApps"), std::to_wstring(g_config.clocks.size())).c_str());
+    if (!g_clockList) return;
+    std::vector<std::wstring> keep = SelectedClockIds();
+    g_clockFill = true;
+    g_clockRowIds.clear();
+    ListView_DeleteAllItems(g_clockList);
+    int index = 0;
+    for (const auto& clock : g_config.clocks) {
+        std::wstring label = clock.name;
+        if (!FileExists(clock.path)) label += L"  " + T(L"missingFile");
+        std::wstring zone = ZoneLabel(clock.zone);
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_IMAGE;
+        item.iItem = index;
+        item.pszText = label.data();
+        item.iImage = IconFor(clock.path);
+        ListView_InsertItem(g_clockList, &item);
+        ListView_SetItemText(g_clockList, index, 1, const_cast<wchar_t*>(zone.c_str()));
+        ListView_SetItemText(g_clockList, index, 2, const_cast<wchar_t*>(clock.path.c_str()));
+        bool hit = false;
+        for (const auto& id : keep) if (id == clock.id) hit = true;
+        if (hit) ListView_SetItemState(g_clockList, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        g_clockRowIds.push_back(clock.id);
+        ++index;
+    }
+    g_clockFill = false;
+    RefreshClockNow();
+}
+
+void ApplyPage() {
+    bool clock = g_page == 1;
+    ShowCtrl(g_panel, !clock);
+    ShowCtrl(g_apps, !clock);
+    ShowCtrl(g_list, !clock);
+    ShowCtrl(g_add, !clock);
+    ShowCtrl(g_removeBtn, !clock);
+    ShowCtrl(g_adapterBtn, !clock);
+    ShowCtrl(g_shortcut, !clock);
+    ShowCtrl(g_domCaption, !clock);
+    ShowCtrl(g_domains, !clock);
+    ShowCtrl(g_domList, !clock);
+    ShowCtrl(g_domSwitch, !clock);
+    ShowCtrl(g_domAdapter, !clock);
+    ShowCtrl(g_domEdit, !clock);
+    ShowCtrl(g_domRemove, !clock);
+    ShowCtrl(g_domAdd, !clock);
+    ShowCtrl(g_ping, !clock);
+    ShowCtrl(g_lan, !clock);
+    ShowCtrl(g_start, !clock);
+    ShowCtrl(g_toggle, !clock);
+    ShowCtrl(g_hint, !clock);
+    ShowCtrl(g_clockNow, clock);
+    ShowCtrl(g_clockCaption, clock);
+    ShowCtrl(g_clockList, clock);
+    ShowCtrl(g_clockRun, clock);
+    ShowCtrl(g_clockZone, clock);
+    ShowCtrl(g_clockRemove, clock);
+    ShowCtrl(g_clockAdd, clock);
+    ShowCtrl(g_clockHint, clock);
+    if (g_subtitle) SetWindowTextW(g_subtitle, T(clock ? L"clockSubtitle" : L"subtitle").c_str());
+    PaintPageButton(g_pageNet, !clock);
+    PaintPageButton(g_pageClock, clock);
+    if (clock) RefreshClockNow();
+}
+
+bool ContainsText(const std::wstring& hay, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    return FindStringOrdinal(FIND_FROMSTART, hay.c_str(), -1, needle.c_str(), -1, TRUE) >= 0;
+}
+
+struct ZoneState {
+    std::vector<ZoneChoice> all;
+    std::vector<ZoneChoice> shown;
+    std::wstring current;
+    std::wstring chosen;
+    bool accepted = false;
+    HWND list = nullptr;
+    HWND search = nullptr;
+};
+
+void FillZoneList(ZoneState* state, const std::wstring& query) {
+    if (!state || !state->list) return;
+    std::wstring keep = state->current;
+    int selected = ListView_GetNextItem(state->list, -1, LVNI_SELECTED);
+    if (selected >= 0 && selected < static_cast<int>(state->shown.size())) keep = state->shown[static_cast<size_t>(selected)].key;
+    state->shown.clear();
+    ListView_DeleteAllItems(state->list);
+    int select = -1;
+    for (const ZoneChoice& zone : state->all) {
+        if (!ContainsText(zone.display, query) && !ContainsText(zone.key, query)) continue;
+        state->shown.push_back(zone);
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(state->shown.size()) - 1;
+        item.pszText = const_cast<wchar_t*>(state->shown.back().display.c_str());
+        ListView_InsertItem(state->list, &item);
+        if (!keep.empty() && IeEquals(zone.key, keep)) select = item.iItem;
+    }
+    if (select >= 0) {
+        ListView_SetItemState(state->list, select, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(state->list, select, FALSE);
+    }
+}
+
+LRESULT CALLBACK ZoneProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<ZoneState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_CREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(created->lpCreateParams));
+        return 0;
+    }
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) return Colorize(msg, wp, lp);
+    if (msg == WM_DRAWITEM) { DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp)); return TRUE; }
+    if (msg == WM_ERASEBKGND) {
+        RECT rect{};
+        GetClientRect(hwnd, &rect);
+        FillRect(reinterpret_cast<HDC>(wp), &rect, g_brBg);
+        return 1;
+    }
+    if (msg == WM_COMMAND && state) {
+        int id = LOWORD(wp);
+        if (id == IDC_ZONE_SEARCH && HIWORD(wp) == EN_CHANGE) {
+            wchar_t query[256];
+            GetWindowTextW(state->search, query, 256);
+            FillZoneList(state, query);
+            return 0;
+        }
+        if (id == IDOK) {
+            int index = ListView_GetNextItem(state->list, -1, LVNI_SELECTED);
+            if (index < 0 || index >= static_cast<int>(state->shown.size())) {
+                ShowMessage(hwnd, state->shown.empty() ? T(L"zoneNone") : T(L"zonePick"), MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            state->chosen = state->shown[static_cast<size_t>(index)].key;
+            state->accepted = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+    }
+    if (msg == WM_NOTIFY && state) {
+        auto* note = reinterpret_cast<NMHDR*>(lp);
+        if (note->idFrom == IDC_ZONE_LIST && note->code == NM_DBLCLK) {
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::wstring ShowZoneDialog(const std::wstring& current) {
+    ZoneState state;
+    state.all = TimeZones();
+    state.current = current;
+    DWORD extra = WS_EX_DLGMODALFRAME | (Persian() ? (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) : 0);
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT bounds{0, 0, S(720), S(620)};
+    AdjustWindowRectEx(&bounds, style, FALSE, extra);
+    HWND dialog = CreateWindowExW(extra, L"KsZone", T(L"zoneTitle").c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
+        bounds.right - bounds.left, bounds.bottom - bounds.top, g_hwnd, nullptr, g_inst, &state);
+    if (!dialog) return L"";
+    DWORD reading = Persian() ? WS_EX_RTLREADING : 0;
+    MakeLabel(dialog, T(L"zoneBody"), S(20), S(16), S(680), S(48), g_font, true, true);
+    MakeLabel(dialog, T(L"zoneSearch"), S(20), S(68), S(680), S(22), g_font, true, false);
+    state.search = CreateWindowExW(reading, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+        S(20), S(94), S(680), S(30), dialog, reinterpret_cast<HMENU>(IDC_ZONE_SEARCH), g_inst, nullptr);
+    SendMessageW(state.search, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+    state.list = MakeList(dialog, IDC_ZONE_LIST, S(20), S(136), S(680), S(400), false);
+    AddColumn(state.list, T(L"colZone"), S(640));
+    FillZoneList(&state, L"");
+    MakeButton(dialog, IDOK, T(L"btnConfirm"), S(500), S(552), S(200), S(36), kBlue, g_font);
+    MakeButton(dialog, IDCANCEL, T(L"btnCancel"), S(20), S(552), S(140), S(36), kButton, g_font);
+    if (state.all.empty()) ShowMessage(dialog, T(L"zoneNone"), MB_OK | MB_ICONINFORMATION);
+    SetFocus(state.search);
+    RunModal(dialog, g_hwnd);
+    return state.accepted ? state.chosen : L"";
+}
+
+std::vector<std::wstring> PickClockFiles() {
+    std::wstring filter = T(L"fileFilter");
+    for (auto& ch : filter) if (ch == L'|') ch = L'\0';
+    filter.push_back(L'\0');
+    std::wstring title = T(L"fileTitle");
+    std::wstring buffer(65536, L'\0');
+    OPENFILENAMEW open{};
+    open.lStructSize = sizeof(open);
+    open.hwndOwner = g_hwnd;
+    open.lpstrFilter = filter.c_str();
+    open.lpstrFile = buffer.data();
+    open.nMaxFile = static_cast<DWORD>(buffer.size());
+    open.lpstrTitle = title.c_str();
+    open.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&open)) return {};
+    std::vector<std::wstring> files;
+    const wchar_t* cursor = buffer.c_str();
+    std::wstring first = cursor;
+    cursor += first.size() + 1;
+    if (*cursor == 0) files.push_back(first);
+    else {
+        while (*cursor) {
+            files.push_back(first + L"\\" + cursor);
+            cursor += wcslen(cursor) + 1;
+        }
+    }
+    return files;
+}
+
+void AddClockPrograms() {
+    std::vector<std::wstring> files = PickClockFiles();
+    if (files.empty()) return;
+    std::vector<std::wstring> added;
+    bool duplicate = false;
+    for (const auto& file : files) {
+        std::wstring resolved = ResolveUserPath(file);
+        if (resolved.empty()) {
+            Warn(Format(T(L"badFile"), file));
+            continue;
+        }
+        std::wstring blocked = ClockBlockReason(resolved);
+        if (!blocked.empty()) {
+            Warn(blocked);
+            continue;
+        }
+        bool exists = false;
+        for (const auto& clock : g_config.clocks) if (IeEquals(FullPath(clock.path), FullPath(resolved))) exists = true;
+        if (exists) {
+            duplicate = true;
+            continue;
+        }
+        ClockEntry clock;
+        clock.id = NewId();
+        clock.name = FriendlyName(resolved, FileNameNoExt(resolved));
+        clock.path = resolved;
+        g_config.clocks.push_back(clock);
+        added.push_back(clock.id);
+    }
+    if (added.empty()) {
+        if (duplicate) Info(T(L"clockDup"));
+        return;
+    }
+    std::wstring zone = ShowZoneDialog(L"");
+    if (!zone.empty()) {
+        for (auto& clock : g_config.clocks) {
+            for (const auto& id : added) if (clock.id == id) clock.zone = zone;
+        }
+    }
+    SaveConfig();
+    RefreshClockList();
+}
+
+void RemoveClocks() {
+    std::vector<std::wstring> ids = SelectedClockIds();
+    if (ids.empty()) {
+        Info(T(L"clockNeed"));
+        return;
+    }
+    std::vector<ClockEntry> remain;
+    for (const auto& clock : g_config.clocks) {
+        bool drop = false;
+        for (const auto& id : ids) if (id == clock.id) drop = true;
+        if (!drop) remain.push_back(clock);
+    }
+    g_config.clocks.swap(remain);
+    SaveConfig();
+    RefreshClockList();
+}
+
+void ChangeClockZone() {
+    std::vector<std::wstring> ids = SelectedClockIds();
+    if (ids.empty()) {
+        Info(T(L"clockNeed"));
+        return;
+    }
+    std::wstring current;
+    if (ClockEntry* first = FindClock(ids[0])) current = first->zone;
+    std::wstring zone = ShowZoneDialog(current);
+    if (zone.empty()) return;
+    for (const auto& id : ids) {
+        if (ClockEntry* clock = FindClock(id)) clock->zone = zone;
+    }
+    SaveConfig();
+    RefreshClockList();
+}
+
+void RunClocks(const std::vector<std::wstring>& ids) {
+    if (ids.empty()) {
+        Info(T(L"clockNeed"));
+        return;
+    }
+    for (const auto& id : ids) {
+        ClockEntry* clock = FindClock(id);
+        if (!clock) continue;
+        if (clock->zone.empty()) {
+            Info(T(L"clockNeedZone"));
+            return;
+        }
+        std::wstring blocked = ClockBlockReason(clock->path);
+        if (!blocked.empty()) {
+            Warn(blocked);
+            return;
+        }
+        if (!FileExists(clock->path)) {
+            Warn(T(L"clockMissing"));
+            return;
+        }
+    }
+    for (const auto& id : ids) {
+        ClockEntry* clock = FindClock(id);
+        if (!clock) continue;
+        if (ClockAlreadyRunning(clock->path)) {
+            Warn(Format(T(L"clockRunning"), clock->name));
+            continue;
+        }
+        std::wstring error = LaunchWithZone(clock->path, clock->zone);
+        if (!error.empty()) Warn(Format(T(L"clockRunFail"), error));
+    }
+}
+
 void CreateControls(HWND hwnd) {
     ClearImages();
     DWORD reading = Persian() ? WS_EX_RTLREADING : 0;
-    MakeLabel(hwnd, T(L"appTitle"), S(24), S(16), S(500), S(40), g_fontTitle, false, false);
+    MakeLabel(hwnd, T(L"appTitle"), S(24), S(16), S(240), S(40), g_fontTitle, false, false);
+    g_pageNet = MakeButton(hwnd, IDC_PAGE_NET, T(L"pageNet"), S(270), S(18), S(120), S(36), kButton, g_font);
+    g_pageClock = MakeButton(hwnd, IDC_PAGE_CLOCK, T(L"pageClock"), S(398), S(18), S(120), S(36), kButton, g_font);
     MakeButton(hwnd, IDC_LANG, Persian() ? L"English" : L"فارسی", S(536), S(18), S(140), S(36), kButton, g_font);
-    MakeLabel(hwnd, T(L"subtitle"), S(24), S(58), S(652), S(52), g_font, true, true);
+    g_subtitle = MakeLabel(hwnd, T(L"subtitle"), S(24), S(58), S(652), S(52), g_font, true, true);
     g_panel = CreateWindowExW(0, L"KsPanel", L"", WS_CHILD | WS_VISIBLE, S(24), S(120), S(652), S(150), hwnd, nullptr, g_inst, nullptr);
     g_apps = MakeLabel(hwnd, Format(T(L"apps"), std::to_wstring(g_config.apps.size())), S(24), S(282), S(652), S(22), g_font, false, false);
     g_list = MakeList(hwnd, IDC_LIST, S(24), S(306), S(652), S(132), false);
@@ -2022,28 +2535,43 @@ void CreateControls(HWND hwnd) {
     AddColumn(g_list, T(L"colApp"), S(170));
     AddColumn(g_list, T(L"colAdapter"), S(180));
     AddColumn(g_list, T(L"colPath"), S(280));
-    MakeButton(hwnd, IDC_ADD, T(L"btnAdd"), S(506), S(446), S(170), S(34), kBlue, g_font);
-    MakeButton(hwnd, IDC_REMOVE, T(L"btnRemove"), S(396), S(446), S(100), S(34), kButton, g_font);
-    MakeButton(hwnd, IDC_ADAPTER, T(L"btnAdapter"), S(206), S(446), S(180), S(34), kButton, g_font);
-    MakeButton(hwnd, IDC_SHORTCUT, T(L"btnShortcut"), S(24), S(446), S(172), S(34), kButton, g_font);
+    g_add = MakeButton(hwnd, IDC_ADD, T(L"btnAdd"), S(506), S(446), S(170), S(34), kBlue, g_font);
+    g_removeBtn = MakeButton(hwnd, IDC_REMOVE, T(L"btnRemove"), S(396), S(446), S(100), S(34), kButton, g_font);
+    g_adapterBtn = MakeButton(hwnd, IDC_ADAPTER, T(L"btnAdapter"), S(206), S(446), S(180), S(34), kButton, g_font);
+    g_shortcut = MakeButton(hwnd, IDC_SHORTCUT, T(L"btnShortcut"), S(24), S(446), S(172), S(34), kButton, g_font);
     g_domCaption = MakeLabel(hwnd, Format(T(L"domains"), std::to_wstring(g_config.domains.size())), S(24), S(488), S(652), S(22), g_font, false, false);
     g_domains = MakeCheck(hwnd, IDC_DOMAINS, T(L"domainOn"), S(24), S(512), S(652), S(24));
     g_domList = MakeList(hwnd, IDC_DOM_LIST, S(24), S(540), S(652), S(108), false);
     AddColumn(g_domList, T(L"colDomain"), S(220));
     AddColumn(g_domList, T(L"colAdapter"), S(200));
     AddColumn(g_domList, T(L"colStatus"), S(210));
-    MakeButton(hwnd, IDC_DOM_ADD, T(L"btnAddDomain"), S(506), S(656), S(170), S(34), kBlue, g_font);
-    MakeButton(hwnd, IDC_DOM_REMOVE, T(L"btnRemove"), S(396), S(656), S(100), S(34), kButton, g_font);
-    MakeButton(hwnd, IDC_DOM_ADAPTER, T(L"btnAdapter"), S(206), S(656), S(180), S(34), kButton, g_font);
-    MakeButton(hwnd, IDC_DOM_SWITCH, T(L"btnDomainSwitch"), S(24), S(656), S(172), S(34), kButton, g_font);
-    MakeButton(hwnd, IDC_PING, T(L"btnPing"), S(24), S(698), S(652), S(34), kBlue, g_font);
-    g_lan = MakeCheck(hwnd, IDC_LAN, T(L"lan"), S(24), S(742), S(652), S(24));
-    g_start = MakeCheck(hwnd, IDC_START, T(L"startup"), S(24), S(768), S(652), S(24));
-    g_toggle = MakeButton(hwnd, IDC_TOGGLE, T(L"btnOn"), S(24), S(798), S(652), S(46), kGreen, g_fontBold);
-    MakeLabel(hwnd, T(L"hint"), S(24), S(850), S(652), S(40), g_fontSmall, true, true);
+    g_domSwitch = MakeButton(hwnd, IDC_DOM_SWITCH, T(L"btnDomainSwitch"), S(24), S(656), S(300), S(34), kButton, g_font);
+    g_domAdapter = MakeButton(hwnd, IDC_DOM_ADAPTER, T(L"btnAdapter"), S(336), S(656), S(340), S(34), kButton, g_font);
+    g_domEdit = MakeButton(hwnd, IDC_DOM_EDIT, T(L"btnEditDomain"), S(24), S(696), S(200), S(34), kButton, g_font);
+    g_domRemove = MakeButton(hwnd, IDC_DOM_REMOVE, T(L"btnRemove"), S(396), S(696), S(100), S(34), kButton, g_font);
+    g_domAdd = MakeButton(hwnd, IDC_DOM_ADD, T(L"btnAddDomain"), S(506), S(696), S(170), S(34), kBlue, g_font);
+    g_ping = MakeButton(hwnd, IDC_PING, T(L"btnPing"), S(24), S(738), S(652), S(34), kBlue, g_font);
+    g_lan = MakeCheck(hwnd, IDC_LAN, T(L"lan"), S(24), S(782), S(652), S(24));
+    g_start = MakeCheck(hwnd, IDC_START, T(L"startup"), S(24), S(808), S(652), S(24));
+    g_toggle = MakeButton(hwnd, IDC_TOGGLE, T(L"btnOn"), S(24), S(838), S(652), S(46), kGreen, g_fontBold);
+    g_hint = MakeLabel(hwnd, T(L"hint"), S(24), S(890), S(652), S(40), g_fontSmall, true, true);
+    g_clockNow = MakeLabel(hwnd, L"", S(24), S(120), S(652), S(56), g_font, false, true);
+    g_clockCaption = MakeLabel(hwnd, Format(T(L"clockApps"), std::to_wstring(g_config.clocks.size())), S(24), S(186), S(652), S(22), g_font, false, false);
+    g_clockList = MakeList(hwnd, IDC_CLOCK_LIST, S(24), S(212), S(652), S(470), false);
+    ListView_SetImageList(g_clockList, g_images, LVSIL_SMALL);
+    AddColumn(g_clockList, T(L"colApp"), S(170));
+    AddColumn(g_clockList, T(L"colZone"), S(230));
+    AddColumn(g_clockList, T(L"colPath"), S(230));
+    g_clockRun = MakeButton(hwnd, IDC_CLOCK_RUN, T(L"btnRun"), S(24), S(696), S(652), S(40), kBlue, g_fontBold);
+    g_clockZone = MakeButton(hwnd, IDC_CLOCK_ZONE, T(L"btnZone"), S(24), S(746), S(250), S(34), kButton, g_font);
+    g_clockRemove = MakeButton(hwnd, IDC_CLOCK_REMOVE, T(L"btnRemove"), S(286), S(746), S(150), S(34), kButton, g_font);
+    g_clockAdd = MakeButton(hwnd, IDC_CLOCK_ADD, T(L"btnAdd"), S(448), S(746), S(228), S(34), kBlue, g_font);
+    g_clockHint = MakeLabel(hwnd, T(L"clockHint"), S(24), S(792), S(652), S(130), g_fontSmall, true, true);
     SetChecks();
     RefreshList();
     RefreshDomainList();
+    RefreshClockList();
+    ApplyPage();
     (void)reading;
 }
 
@@ -2073,6 +2601,57 @@ void ShowMainWindow() {
     SetForegroundWindow(g_hwnd);
 }
 
+bool g_fitting = false;
+HMONITOR g_monitor = nullptr;
+
+void AdjustForDpi(RECT* bounds, DWORD style, DWORD extra, UINT dpi) {
+    auto fn = reinterpret_cast<BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT)>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+    if (fn) fn(bounds, style, FALSE, extra, dpi);
+    else AdjustWindowRectEx(bounds, style, FALSE, extra);
+}
+
+int DpiOfWindow(HWND hwnd) {
+    auto fn = reinterpret_cast<UINT (WINAPI*)(HWND)>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    if (fn && hwnd) {
+        UINT dpi = fn(hwnd);
+        if (dpi >= 72) return static_cast<int>(dpi);
+    }
+    return g_dpi > 0 ? g_dpi : 96;
+}
+
+int ChooseDpi(int dpi, const RECT& work, DWORD style, DWORD extra) {
+    if (dpi < 72) dpi = 72;
+    int availW = work.right - work.left;
+    int availH = work.bottom - work.top;
+    if (availW < 320 || availH < 240) return dpi;
+    for (int guard = 0; guard < 8; ++guard) {
+        RECT bounds{0, 0, MulDiv(700, dpi, 96), MulDiv(950, dpi, 96)};
+        AdjustForDpi(&bounds, style, extra, static_cast<UINT>(dpi));
+        int width = bounds.right - bounds.left;
+        int height = bounds.bottom - bounds.top;
+        if (width <= availW && height <= availH) return dpi;
+        int byW = width > 0 ? MulDiv(dpi, availW, width) : dpi;
+        int byH = height > 0 ? MulDiv(dpi, availH, height) : dpi;
+        int next = byW < byH ? byW : byH;
+        if (next >= dpi) next = dpi - 4;
+        if (next < 72) return 72;
+        dpi = next;
+    }
+    return dpi < 72 ? 72 : dpi;
+}
+
+void RecreateFonts() {
+    if (g_font) DeleteObject(g_font);
+    if (g_fontSmall) DeleteObject(g_fontSmall);
+    if (g_fontBold) DeleteObject(g_fontBold);
+    if (g_fontTitle) DeleteObject(g_fontTitle);
+    g_font = MakeFont(10, FW_NORMAL);
+    g_fontSmall = MakeFont(9, FW_NORMAL);
+    g_fontBold = MakeFont(16, FW_BOLD);
+    g_fontTitle = MakeFont(20, FW_BOLD);
+}
+
 void RebuildUi() {
     LONG_PTR extra = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
     extra &= ~(WS_EX_LAYOUTRTL | WS_EX_RTLREADING | WS_EX_LTRREADING);
@@ -2082,9 +2661,53 @@ void RebuildUi() {
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     while (HWND child = GetWindow(g_hwnd, GW_CHILD)) DestroyWindow(child);
     g_panel = g_list = g_domList = g_domains = g_domCaption = g_toggle = g_lan = g_start = g_apps = nullptr;
+    g_subtitle = g_hint = g_add = g_removeBtn = g_adapterBtn = g_shortcut = nullptr;
+    g_domSwitch = g_domAdapter = g_domEdit = g_domRemove = g_domAdd = g_ping = nullptr;
+    g_pageNet = g_pageClock = g_clockNow = g_clockCaption = g_clockList = nullptr;
+    g_clockRun = g_clockZone = g_clockRemove = g_clockAdd = g_clockHint = nullptr;
     CreateControls(g_hwnd);
     FillMenu();
     UpdateView();
+}
+
+void FitToMonitor(HWND hwnd, int dpiHint) {
+    if (g_fitting || !hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) return;
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return;
+    g_fitting = true;
+    g_monitor = monitor;
+    DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    DWORD extra = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    int dpi = dpiHint > 0 ? dpiHint : DpiOfWindow(hwnd);
+    int fitted = ChooseDpi(dpi, info.rcWork, style, extra);
+    if (fitted != g_dpi) {
+        g_dpi = fitted;
+        RecreateFonts();
+        RebuildUi();
+    }
+    RECT bounds{0, 0, S(700), S(950)};
+    AdjustForDpi(&bounds, style, extra, static_cast<UINT>(g_dpi));
+    int width = bounds.right - bounds.left;
+    int height = bounds.bottom - bounds.top;
+    RECT now{};
+    GetWindowRect(hwnd, &now);
+    int x = now.left;
+    int y = now.top;
+    if (x < info.rcWork.left) x = info.rcWork.left;
+    if (y < info.rcWork.top) y = info.rcWork.top;
+    if (x + width > info.rcWork.right) x = info.rcWork.right - width;
+    if (y + height > info.rcWork.bottom) y = info.rcWork.bottom - height;
+    if (x < info.rcWork.left) x = info.rcWork.left;
+    if (y < info.rcWork.top) y = info.rcWork.top;
+    int haveW = now.right - now.left;
+    int haveH = now.bottom - now.top;
+    if (x != now.left || y != now.top || width != haveW || height != haveH) {
+        SetWindowPos(hwnd, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_fitting = false;
 }
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2131,7 +2754,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PublishDomainWatch();
             RefreshPlan();
             std::wstring signature = RuleSignature(g_plan);
-            if (signature != g_lastSignature) SyncRules(&g_plan);
+            if (signature != g_lastSignature) {
+                NoteWork(T(L"workFirewall"));
+                SyncRules(&g_plan);
+            }
             NoteDomainApplied();
         } catch (const KsError& error) {
             Log(error.message);
@@ -2139,10 +2765,23 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UpdateView();
         }
         SetWorkerSync(false);
+        if (g_lastError.empty()) UpdateView();
         return g_lastError.empty() ? 1 : 0;
     case WM_APP_REBUILD:
         RebuildUi();
         return 0;
+    case WM_DPICHANGED:
+        FitToMonitor(hwnd, LOWORD(wp));
+        return 0;
+    case WM_EXITSIZEMOVE:
+    case WM_DISPLAYCHANGE:
+        FitToMonitor(hwnd, 0);
+        return 0;
+    case WM_WINDOWPOSCHANGED: {
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor && monitor != g_monitor) FitToMonitor(hwnd, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id == IDC_LANG || id == IDM_LANG) {
@@ -2173,10 +2812,17 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_TOGGLE || id == IDM_TOGGLE) { SetProtection(!g_config.enabled); return 0; }
         if (id == IDC_DOMAINS && !g_uiLock) { SetDomainProtection(SendMessageW(g_domains, BM_GETCHECK, 0, 0) == BST_CHECKED); return 0; }
         if (id == IDC_DOM_ADD) { AddDomain(); return 0; }
+        if (id == IDC_DOM_EDIT) { EditDomain(); return 0; }
         if (id == IDC_DOM_REMOVE) { RemoveDomains(); return 0; }
         if (id == IDC_DOM_ADAPTER) { ChangeDomainAdapter(); return 0; }
         if (id == IDC_DOM_SWITCH) { SwitchDomains(); return 0; }
         if (id == IDC_PING) { ShowPingDialog(); return 0; }
+        if (id == IDC_PAGE_NET) { g_page = 0; ApplyPage(); return 0; }
+        if (id == IDC_PAGE_CLOCK) { g_page = 1; ApplyPage(); return 0; }
+        if (id == IDC_CLOCK_ADD) { AddClockPrograms(); return 0; }
+        if (id == IDC_CLOCK_REMOVE) { RemoveClocks(); return 0; }
+        if (id == IDC_CLOCK_ZONE) { ChangeClockZone(); return 0; }
+        if (id == IDC_CLOCK_RUN) { RunClocks(SelectedClockIds()); return 0; }
         if (id == IDM_OPEN) { ShowMainWindow(); return 0; }
         if (id == IDM_EXIT) { g_reallyExit = true; DestroyWindow(hwnd); return 0; }
         if (id == IDM_EXITOFF) {
@@ -2226,6 +2872,22 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* key = reinterpret_cast<NMLVKEYDOWN*>(lp);
             if (key->wVKey == VK_DELETE) RemoveDomains();
         }
+        if (note->idFrom == IDC_DOM_LIST && note->code == NM_DBLCLK) {
+            EditDomain();
+            return 0;
+        }
+        if (note->idFrom == IDC_CLOCK_LIST && note->code == LVN_KEYDOWN) {
+            auto* key = reinterpret_cast<NMLVKEYDOWN*>(lp);
+            if (key->wVKey == VK_DELETE) RemoveClocks();
+        }
+        if (note->idFrom == IDC_CLOCK_LIST && note->code == NM_DBLCLK) {
+            RunClocks(SelectedClockIds());
+            return 0;
+        }
+        if (note->idFrom == IDC_CLOCK_LIST && note->code == LVN_ITEMCHANGED && !g_clockFill) {
+            RefreshClockNow();
+            return 0;
+        }
         return 0;
     }
     case WM_CLOSE:
@@ -2251,6 +2913,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+static DWORD g_uiThread = 0;
+
+void NoteWork(const std::wstring& text) {
+    if (g_uiThread != 0 && GetCurrentThreadId() != g_uiThread) {
+        Log(text);
+        return;
+    }
+    ShowWork(text);
+}
+
+void KeepUiAlive() {
+    if (g_uiThread != 0 && GetCurrentThreadId() != g_uiThread) return;
+    PumpUi();
+}
+
 static void RegisterOnce(const wchar_t* name, WNDPROC proc, HBRUSH brush) {
     WNDCLASSW cls{};
     cls.lpfnWndProc = proc;
@@ -2262,6 +2939,7 @@ static void RegisterOnce(const wchar_t* name, WNDPROC proc, HBRUSH brush) {
 }
 
 void RunUi(bool startInTray) {
+    g_uiThread = GetCurrentThreadId();
     auto dpiOf = reinterpret_cast<UINT (WINAPI*)()>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
     g_dpi = dpiOf ? static_cast<int>(dpiOf()) : 96;
     if (g_dpi < 96) g_dpi = 96;
@@ -2287,9 +2965,10 @@ void RunUi(bool startInTray) {
     RegisterOnce(L"KsAdapter", AdapterProc, g_brBg);
     RegisterOnce(L"KsDomain", DomainProc, g_brBg);
     RegisterOnce(L"KsPing", PingProc, g_brBg);
+    RegisterOnce(L"KsZone", ZoneProc, g_brBg);
     DWORD extra = WS_EX_APPWINDOW | (Persian() ? (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) : 0);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, S(700), S(910)};
+    RECT bounds{0, 0, S(700), S(950)};
     AdjustWindowRectEx(&bounds, style, FALSE, extra);
     int width = bounds.right - bounds.left;
     int height = bounds.bottom - bounds.top;
@@ -2302,7 +2981,10 @@ void RunUi(bool startInTray) {
     EnsureTray();
     UpdateView();
     if (startInTray) HideToTray();
-    else ShowWindow(g_hwnd, SW_SHOW);
+    else {
+        ShowWindow(g_hwnd, SW_SHOW);
+        FitToMonitor(g_hwnd, 0);
+    }
     SetTimer(g_hwnd, 1, 2000, nullptr);
     PostMessageW(g_hwnd, WM_APP_TICK, 0, 0);
     MSG msg{};

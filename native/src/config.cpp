@@ -1,9 +1,12 @@
 #include "ks.h"
 
 #include <algorithm>
+#include <mutex>
 
 void Log(const std::wstring& message) {
     try {
+        static std::mutex gate;
+        std::lock_guard<std::mutex> lock(gate);
         CreateDirectoryW(g_paths.root.c_str(), nullptr);
         SYSTEMTIME now{};
         GetLocalTime(&now);
@@ -302,6 +305,22 @@ Config ReadConfig() {
             config.domains.push_back(std::move(domain));
         }
     }
+    const Json* clocks = root.get(L"clocks");
+    if (clocks && clocks->type == Json::Array) {
+        for (const Json& item : clocks->arr) {
+            if (item.type != Json::Object) continue;
+            std::wstring path = AsString(item.get(L"path"));
+            if (path.empty()) continue;
+            ClockEntry clock;
+            clock.id = AsString(item.get(L"id"));
+            if (clock.id.empty()) clock.id = NewId();
+            clock.name = AsString(item.get(L"name"));
+            if (clock.name.empty()) clock.name = FileNameNoExt(path);
+            clock.path = path;
+            clock.zone = AsString(item.get(L"zone"));
+            config.clocks.push_back(std::move(clock));
+        }
+    }
     return config;
 }
 
@@ -338,16 +357,32 @@ void SaveConfig(const Config& config) {
         }
         domains = L"[\r\n" + body + L"\r\n  ]";
     }
+    std::wstring clocks = L"[]";
+    if (!config.clocks.empty()) {
+        std::wstring body;
+        for (size_t i = 0; i < config.clocks.size(); ++i) {
+            const ClockEntry& clock = config.clocks[i];
+            if (i) body += L",\r\n";
+            body += L"    {\r\n";
+            body += L"      \"id\": \"" + EscapeJson(clock.id) + L"\",\r\n";
+            body += L"      \"name\": \"" + EscapeJson(clock.name) + L"\",\r\n";
+            body += L"      \"path\": \"" + EscapeJson(clock.path) + L"\",\r\n";
+            body += L"      \"zone\": \"" + EscapeJson(clock.zone) + L"\"\r\n";
+            body += L"    }";
+        }
+        clocks = L"[\r\n" + body + L"\r\n  ]";
+    }
     std::wstring text;
     text += L"{\r\n";
-    text += L"  \"version\": 3,\r\n";
+    text += L"  \"version\": 4,\r\n";
     text += std::wstring(L"  \"enabled\": ") + (config.enabled ? L"true" : L"false") + L",\r\n";
     text += std::wstring(L"  \"allowLan\": ") + (config.allowLan ? L"true" : L"false") + L",\r\n";
     text += std::wstring(L"  \"startWithWindows\": ") + (config.startWithWindows ? L"true" : L"false") + L",\r\n";
     text += std::wstring(L"  \"domainsEnabled\": ") + (config.domainsEnabled ? L"true" : L"false") + L",\r\n";
     text += L"  \"language\": \"" + EscapeJson(config.language) + L"\",\r\n";
     text += L"  \"apps\": " + apps + L",\r\n";
-    text += L"  \"domains\": " + domains + L"\r\n";
+    text += L"  \"domains\": " + domains + L",\r\n";
+    text += L"  \"clocks\": " + clocks + L"\r\n";
     text += L"}\r\n";
     WriteFileText(g_paths.config, text);
     TouchStamp();

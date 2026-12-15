@@ -101,6 +101,18 @@ struct Plan {
     bool anyClosed = false;
 };
 
+struct ClockEntry {
+    std::wstring id;
+    std::wstring name;
+    std::wstring path;
+    std::wstring zone;
+};
+
+struct ZoneChoice {
+    std::wstring key;
+    std::wstring display;
+};
+
 struct Config {
     bool enabled = false;
     bool allowLan = true;
@@ -109,6 +121,7 @@ struct Config {
     std::wstring language = L"fa";
     std::vector<AppEntry> apps;
     std::vector<DomainEntry> domains;
+    std::vector<ClockEntry> clocks;
 };
 
 constexpr UINT WM_APP_DOMAIN = WM_APP + 4;
@@ -154,6 +167,8 @@ std::wstring WideFromUtf8(const std::string& bytes);
 std::string Utf8FromWide(const std::wstring& text);
 
 void Log(const std::wstring& message);
+void NoteWork(const std::wstring& text);
+void KeepUiAlive();
 void InitPaths();
 void SetPaths(const std::wstring& root);
 Config DefaultConfig();
@@ -230,3 +245,11 @@ HICON MakeShieldIcon(COLORREF color);
 
 void RunUi(bool startInTray);
 void RunEmergency();
+
+std::vector<ZoneChoice> TimeZones();
+std::wstring ZoneLabel(const std::wstring& key);
+bool ZoneLocalTime(const std::wstring& key, SYSTEMTIME* local);
+std::wstring ClockBlockReason(const std::wstring& path);
+bool ClockAlreadyRunning(const std::wstring& path);
+std::wstring LaunchWithZone(const std::wstring& path, const std::wstring& zone, HANDLE stdOut = nullptr, HANDLE* processOut = nullptr, const wchar_t* arguments = nullptr);
+int RunClockSelfTest();

@@ -31,11 +31,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     bool background = false;
     bool removeAll = false;
     bool selfTest = false;
+    bool clockTest = false;
     for (int i = 1; argv && i < argc; ++i) {
         std::wstring arg = LowerArg(argv[i]);
         if (arg == L"--background" || arg == L"-background" || arg == L"/background") background = true;
         else if (arg == L"--remove-all" || arg == L"--removeall" || arg == L"-remove-all" || arg == L"-removeall") removeAll = true;
         else if (arg == L"--self-test" || arg == L"--selftest" || arg == L"-selftest") selfTest = true;
+        else if (arg == L"--clock-self-test" || arg == L"--clockselftest") clockTest = true;
+        else if (arg == L"--clock-launch" && i + 2 < argc) {
+            if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+                FILE* console = nullptr;
+                freopen_s(&console, "CONOUT$", "w", stdout);
+            }
+            InitPaths();
+            g_config = DefaultConfig();
+            g_config.language = L"en";
+            std::wstring extra;
+            for (int n = i + 3; n < argc; ++n) {
+                if (!extra.empty()) extra += L" ";
+                if (wcschr(argv[n], L' ')) extra += L"\"" + std::wstring(argv[n]) + L"\"";
+                else extra += argv[n];
+            }
+            std::wstring error = LaunchWithZone(argv[i + 1], argv[i + 2], nullptr, nullptr, extra.empty() ? nullptr : extra.c_str());
+            if (!error.empty()) {
+                printf("%ls\n", error.c_str());
+                LocalFree(argv);
+                return 1;
+            }
+            LocalFree(argv);
+            return 0;
+        }
     }
     if (argv) LocalFree(argv);
 
@@ -50,6 +75,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         int code = RunSelfTest();
         ShutdownWinsock();
         if (SUCCEEDED(ole)) OleUninitialize();
+        return code;
+    }
+
+    if (clockTest) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE* console = nullptr;
+            freopen_s(&console, "CONOUT$", "w", stdout);
+        }
+        InitPaths();
+        g_config = DefaultConfig();
+        g_config.language = L"en";
+        int code = RunClockSelfTest();
         return code;
     }
 

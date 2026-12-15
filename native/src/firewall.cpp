@@ -1,7 +1,10 @@
 #include "ks.h"
 
+#include <objbase.h>
 #include <netfw.h>
 #include <oleauto.h>
+
+#include <algorithm>
 
 namespace {
 
@@ -169,6 +172,7 @@ void RemoveName(Fw& fw, const std::wstring& name) {
     if (FAILED(fw.rules->Item(id, rule.Put()))) return;
     if (!IsOurRule(rule.Get())) return;
     fw.rules->Remove(id);
+    KeepUiAlive();
 }
 
 std::vector<std::wstring> ListOurNames(Fw& fw) {
@@ -179,7 +183,9 @@ std::vector<std::wstring> ListOurNames(Fw& fw) {
     if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(enumerator.Put())))) return names;
     VARIANT value;
     VariantInit(&value);
+    int seen = 0;
     while (enumerator->Next(1, &value, nullptr) == S_OK) {
+        if ((++seen % 20) == 0) KeepUiAlive();
         if (value.vt == VT_DISPATCH && value.pdispVal) {
             ComPtr<INetFwRule> rule;
             if (SUCCEEDED(value.pdispVal->QueryInterface(IID_PPV_ARGS(rule.Put()))) && IsOurRule(rule.Get())) {
@@ -232,6 +238,7 @@ std::wstring CreateBlockRule(Fw& fw, const std::wstring& appName, const std::wst
         Log(detail);
         throw KsError(Format(T(L"ruleUnsafe"), appName));
     }
+    KeepUiAlive();
     return title;
 }
 
@@ -271,6 +278,7 @@ std::wstring CreateAddressBlockRule(Fw& fw, const std::wstring& label, const std
         Log(L"domain rule rejected " + label + L" remote=" + storedRemote);
         throw KsError(Format(T(L"ruleUnsafe"), label));
     }
+    KeepUiAlive();
     return title;
 }
 
@@ -296,6 +304,103 @@ std::vector<std::wstring> RuleNames(const std::wstring& stored) {
         at = bar + 1;
     }
     return out;
+}
+
+struct DomainTask {
+    DomainBlock block;
+    int indexBase = 0;
+    std::vector<std::wstring> titles;
+    int skipped = 0;
+    std::wstring error;
+};
+
+std::wstring FaceKey(const std::vector<Adapter>& rows) {
+    std::vector<std::wstring> parts;
+    for (const auto& row : rows) {
+        if (row.name.empty()) continue;
+        parts.push_back(Lower(row.name) + (row.upWithIp ? L"|1" : L"|0"));
+    }
+    std::sort(parts.begin(), parts.end());
+    return Join(parts, L";");
+}
+
+std::wstring g_faceKey;
+
+void FillDomainTask(Fw& fw, DomainTask& task) {
+    int index = task.indexBase;
+    std::wstring remote = Join(task.block.addresses, L",");
+    for (const auto& face : task.block.blocked) {
+        std::wstring title = CreateAddressBlockRule(fw, task.block.name, remote, {face}, task.block.allowed, index++);
+        if (title.empty()) ++task.skipped;
+        else task.titles.push_back(std::move(title));
+    }
+}
+
+DWORD WINAPI DomainTaskProc(LPVOID param) {
+    HRESULT ole = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto* task = static_cast<DomainTask*>(param);
+    try {
+        Fw fw;
+        FillDomainTask(fw, *task);
+    } catch (const KsError& error) {
+        task->error = error.message;
+    } catch (...) {
+        task->error = L"domain rule failed";
+    }
+    if (SUCCEEDED(ole)) CoUninitialize();
+    return 0;
+}
+
+void RunDomainTasks(Fw& fw, std::vector<DomainTask>& tasks, bool together) {
+    if (!together || tasks.size() < 2) {
+        for (auto& task : tasks) {
+            if (!task.error.empty()) return;
+            NoteWork(Format(T(L"workDomain"), task.block.name));
+            try {
+                FillDomainTask(fw, task);
+            } catch (const KsError& error) {
+                task.error = error.message;
+                return;
+            } catch (...) {
+                task.error = L"domain rule failed";
+                return;
+            }
+        }
+        return;
+    }
+    NoteWork(Format(T(L"workDomainTogether"), L"0", std::to_wstring(tasks.size())));
+    std::vector<HANDLE> pending;
+    pending.reserve(tasks.size());
+    for (auto& task : tasks) {
+        HANDLE thread = CreateThread(nullptr, 0, DomainTaskProc, &task, 0, nullptr);
+        if (thread) pending.push_back(thread);
+        else {
+            try {
+                FillDomainTask(fw, task);
+            } catch (const KsError& error) {
+                task.error = error.message;
+            } catch (...) {
+                task.error = L"domain rule failed";
+            }
+        }
+    }
+    int shown = -1;
+    while (!pending.empty()) {
+        DWORD count = static_cast<DWORD>(pending.size() < 64 ? pending.size() : 64);
+        MsgWaitForMultipleObjects(count, pending.data(), FALSE, 80, QS_PAINT);
+        KeepUiAlive();
+        std::vector<HANDLE> still;
+        for (HANDLE thread : pending) {
+            if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0) CloseHandle(thread);
+            else still.push_back(thread);
+        }
+        pending.swap(still);
+        int done = static_cast<int>(tasks.size() - pending.size());
+        if (done != shown) {
+            shown = done;
+            NoteWork(Format(T(L"workDomainTogether"), std::to_wstring(done), std::to_wstring(tasks.size())));
+        }
+    }
 }
 
 }  // namespace
@@ -403,12 +508,15 @@ void SyncRules(const Plan* plan) {
     bool rebuildApp = !g_haveApplied || appSig != g_appApplied;
     bool rebuildDom = !g_haveApplied || domSig != g_domApplied;
     if (!rebuildApp && !rebuildDom) {
+        g_faceKey = FaceKey(plan->adapters);
         g_lastSignature = RuleSignature(*plan);
         g_lastError.clear();
         NoteDomainApplied();
         return;
     }
+    bool domainTogether = g_faceKey.empty() || g_faceKey != FaceKey(plan->adapters);
 
+    NoteWork(T(L"workFirewall"));
     Fw fw;
     std::vector<std::wstring> keep;
     if (!g_config.enabled) {
@@ -455,6 +563,7 @@ void SyncRules(const Plan* plan) {
             for (size_t n = 0; n < jobs.size(); ++n) {
                 if (DiskSaysDisabled()) throw KsError(L"EXTERNAL_OFF");
                 const AppEntry& app = g_config.apps[jobs[n].index];
+                NoteWork(Format(T(L"workApp"), app.name.empty() ? app.path : app.name));
                 std::vector<std::wstring> mine;
                 int faceIndex = 0;
                 for (const auto& face : jobs[n].blocked) {
@@ -503,27 +612,27 @@ void SyncRules(const Plan* plan) {
         std::vector<DomainBlock> blocks = CollectDomainBlocks(plan->adapters);
         std::vector<std::wstring> created;
         try {
-            int index = 0;
+            if (DiskSaysDomainsOff()) throw KsError(L"DOMAIN_OFF");
             for (auto& domain : g_config.domains) domain.ruleName.clear();
+            std::vector<DomainTask> tasks;
+            tasks.reserve(blocks.size());
+            int index = 0;
             for (const auto& block : blocks) {
-                if (DiskSaysDomainsOff()) throw KsError(L"DOMAIN_OFF");
                 if (block.addresses.empty() || block.blocked.empty()) continue;
-                std::vector<std::wstring> mine;
-                std::wstring remote = Join(block.addresses, L",");
-                int skipped = 0;
-                for (const auto& face : block.blocked) {
-                    std::wstring title = CreateAddressBlockRule(fw, block.name, remote, {face}, block.allowed, index++);
-                    if (title.empty()) {
-                        ++skipped;
-                        continue;
-                    }
-                    mine.push_back(std::move(title));
-                }
-                Log(L"domain rules " + block.name + L" added=" + std::to_wstring(mine.size()) + L" skipped=" + std::to_wstring(skipped));
+                DomainTask task;
+                task.block = block;
+                task.indexBase = index;
+                index += static_cast<int>(block.blocked.size());
+                tasks.push_back(std::move(task));
+            }
+            RunDomainTasks(fw, tasks, domainTogether);
+            for (auto& task : tasks) {
+                created.insert(created.end(), task.titles.begin(), task.titles.end());
+                if (!task.error.empty()) throw KsError(task.error);
+                Log(L"domain rules " + task.block.name + L" added=" + std::to_wstring(task.titles.size()) + L" skipped=" + std::to_wstring(task.skipped));
                 for (auto& domain : g_config.domains) {
-                    if (domain.id == block.id) domain.ruleName = Join(mine, L"|");
+                    if (domain.id == task.block.id) domain.ruleName = Join(task.titles, L"|");
                 }
-                created.insert(created.end(), mine.begin(), mine.end());
             }
             for (const auto& old : oldNames) if (!Listed(created, old)) RemoveName(fw, old);
             for (const auto& name : created) keep.push_back(name);
@@ -552,12 +661,14 @@ void SyncRules(const Plan* plan) {
         }
     }
 
+    NoteWork(T(L"workSweep"));
     for (const auto& name : ListOurNames(fw)) {
         if (!Listed(keep, name)) RemoveName(fw, name);
     }
     if (keep.empty()) ClearArmed();
     else SetArmed();
     SaveConfig();
+    g_faceKey = FaceKey(plan->adapters);
     g_appApplied = appSig;
     g_domApplied = domSig;
     g_haveApplied = true;
