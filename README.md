@@ -2,11 +2,11 @@
 
 Kilify is a Windows kill switch. A program or a domain you choose can leave only through the network adapter you pick. If that adapter is down, that program or domain stops. Everything else keeps working.
 
-The window title is KillSwitch. The download is one file, `KillSwitch.exe`, for 64-bit Windows 10 and 11. There is no installer.
+The window title is KillSwitch. The download is `KillSwitch.exe` and `ksclock64.dll`, for 64-bit Windows 10 and 11. There is no installer. Keep both files in the same folder.
 
 ## Download
 
-Get the built app from [Releases](https://github.com/theyazdi/kilify/releases), or use the `KillSwitch.exe` already in this repository.
+Get both files from [Releases](https://github.com/theyazdi/kilify/releases), or use the copies already in this repository.
 
 ## Use it
 
@@ -28,6 +28,16 @@ KillSwitch.exe --remove-all
 ```
 
 The app can switch between English and Persian from its own menu.
+
+## Clock
+
+The Clock page gives one program its own time zone. Windows itself keeps your real time zone.
+
+1. Open the Clock page.
+2. Add a program and choose a zone, such as UAE, UK, or Berlin.
+3. Close that program if it is already open, then press Run.
+
+Only the copy started from here sees the selected local time and time zone. Universal time stays real. A program that reads the time from its own server still shows the Windows clock. `ksclock64.dll` has to sit next to `KillSwitch.exe`, or the Clock page cannot start the program.
 
 ## What it does
 
@@ -53,7 +63,7 @@ Turning protection on needs administrator rights, because the app writes Windows
 
 The sources are in `native`. From that folder, run `build.bat`.
 
-You need Visual Studio Build Tools with the C++ workload, or [MSYS2](https://www.msys2.org/) with `mingw-w64-ucrt-x86_64-gcc`. The script writes `native\build\KillSwitch.exe`.
+You need Visual Studio Build Tools with the C++ workload, or [MSYS2](https://www.msys2.org/) with `mingw-w64-ucrt-x86_64-gcc`. The script writes `KillSwitch.exe` and `ksclock64.dll`.
 
 ## License
 
@@ -65,7 +75,7 @@ You need Visual Studio Build Tools with the C++ workload, or [MSYS2](https://www
 
 Kilify یک کیل‌سوییچ برای ویندوز است. هر برنامه یا دامنه‌ای که انتخاب کنید فقط از کارت شبکه‌ای که خودتان تعیین کرده‌اید خارج می‌شود. اگر آن کارت قطع باشد، همان برنامه یا دامنه کار نمی‌کند. بقیه چیزها محدود نمی‌شوند.
 
-فایل آماده `KillSwitch.exe` است و روی ویندوز ۱۰ و ۱۱ نسخه ۶۴بیتی اجرا می‌شود. نصب‌کننده ندارد. از [Releases](https://github.com/theyazdi/kilify/releases) دانلود کنید.
+فایل‌های آماده `KillSwitch.exe` و `ksclock64.dll` هستند و روی ویندوز ۱۰ و ۱۱ نسخه ۶۴بیتی اجرا می‌شوند. نصب‌کننده ندارد. هر دو را از [Releases](https://github.com/theyazdi/kilify/releases) بگیرید و در یک پوشه بگذارید.
 
 1. برنامه را باز کنید.
 2. یک برنامه اضافه کنید، یا دامنه‌ای مثل `google.com`، یا آی‌پی مثل `192.168.111.243`. زیردامنه‌های یک دامنه هم شامل می‌شوند.
@@ -85,3 +95,13 @@ KillSwitch.exe --remove-all
 ```
 
 زبان برنامه از منوی خودش بین فارسی و انگلیسی عوض می‌شود.
+
+## ساعت
+
+صفحهٔ ساعت به یک برنامه منطقهٔ زمانی جدا می‌دهد. ساعت خود ویندوز عوض نمی‌شود.
+
+1. صفحهٔ ساعت را باز کنید.
+2. برنامه را اضافه کنید و منطقه را انتخاب کنید، مثل امارات، انگلیس، یا برلین.
+3. اگر آن برنامه باز است اول ببندیدش، بعد Run را بزنید.
+
+فقط نسخه‌ای که از اینجا اجرا شود ساعت محلی و منطقهٔ انتخاب‌شده را می‌بیند. زمان جهانی واقعی می‌ماند. اگر برنامه ساعت را از سرور خودش بگیرد، ساعت ویندوز را نشان می‌دهد. `ksclock64.dll` باید کنار `KillSwitch.exe` باشد، وگرنه صفحهٔ ساعت برنامه را باز نمی‌کند.
